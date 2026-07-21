@@ -2,11 +2,14 @@
   'use strict';
 
   var CLAVE = 'trota-merma-v1';
+  var CLAVE_PRUEBA = 'trota-merma-prueba-v1'; // registros de práctica (modo capacitación)
   var USUARIOS = ['Daniel','Alexander','Angelica','Fernanda'];
+  var USUARIO_PRUEBA = 'Prueba';
   var TURNOS = ['Mañana','Tarde'];
   var MOTIVOS = ['Caducado','Se echó a perder','Error de preparación','Se quemó','Se cayó / se tiró','Devolución de cliente','Cortesía / degustación','Otro'];
   var MESES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
   var MESES_CORTO = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+  var DIAS = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
 
   // ---------- Modo: online (Supabase, sin contraseña) o local (este navegador) ----------
   // Abrir con  index.html?local  fuerza el modo local aunque haya configuración.
@@ -20,8 +23,13 @@
   var vista = { y: +hoy.slice(0,4), m: +hoy.slice(5,7) }; // mes visible
   var editandoId = null;
   var usuarioActual = ''; // quién captura (elegido en la hoja de selección)
+  // Modo capacitación: se entra como "Prueba"; los registros van a un
+  // espacio aparte SOLO de este dispositivo y no tocan el registro real.
+  var modoPrueba = false;
 
   var $ = function(id){ return document.getElementById(id); };
+
+  function claveActiva(){ return modoPrueba ? CLAVE_PRUEBA : CLAVE; }
 
   // ---------- Validación y saneo ----------
   function esRegValido(m){
@@ -57,11 +65,11 @@
       : 'id-' + Date.now() + '-' + Math.floor(Math.random()*1e9);
   }
 
-  // ---------- Almacenamiento local ----------
+  // ---------- Almacenamiento local (datos reales sin internet, o práctica) ----------
   function cargarLocal(){
     var crudo = null;
     try{
-      crudo = localStorage.getItem(CLAVE);
+      crudo = localStorage.getItem(claveActiva());
       if(crudo){
         var d = JSON.parse(crudo);
         if(d && typeof d === 'object' && Array.isArray(d.merma)){
@@ -70,7 +78,7 @@
       }
     }catch(e){
       // conservar copia de los datos corruptos antes de arrancar limpio
-      try{ if(crudo) localStorage.setItem(CLAVE + '-corrupto', crudo); }catch(_e){}
+      try{ if(crudo) localStorage.setItem(claveActiva() + '-corrupto', crudo); }catch(_e){}
       alert('Los datos guardados en este navegador estaban dañados y no se pudieron leer.\nSe guardó una copia interna; si tienes un respaldo (.json), restáuralo con «Restaurar respaldo».');
     }
     return { merma: [] };
@@ -78,7 +86,7 @@
 
   function guardarLocal(){
     try{
-      localStorage.setItem(CLAVE, JSON.stringify(datos));
+      localStorage.setItem(claveActiva(), JSON.stringify(datos));
     }catch(e){
       alert('No se pudo guardar en este navegador. Exporta un respaldo para no perder los datos.');
     }
@@ -117,9 +125,12 @@
       });
   }
 
-  // ---------- Operaciones (funcionan en ambos modos; devuelven Promise<bool>) ----------
+  // ---------- Operaciones (devuelven Promise<bool>) ----------
+  // En modo práctica u offline se guarda en este navegador; online, en Supabase.
+  function esLocal(){ return !modoOnline || modoPrueba; }
+
   function opAgregar(reg){
-    if(!modoOnline){
+    if(esLocal()){
       reg.id = nuevoId();
       datos.merma.push(reg);
       guardarLocal();
@@ -153,7 +164,7 @@
       var reg = datos.merma.find(function(x){ return x.id === id; });
       if(reg){ reg.fecha = cambios.fecha; reg.turno = cambios.turno; reg.producto = cambios.producto; reg.cantidad = cambios.cantidad; reg.motivo = cambios.motivo; }
     };
-    if(!modoOnline){ aplicar(); guardarLocal(); return Promise.resolve(true); }
+    if(esLocal()){ aplicar(); guardarLocal(); return Promise.resolve(true); }
     return conOp(sb.from('trota_merma')
       .update({ fecha: cambios.fecha, turno: cambios.turno, producto: cambios.producto, cantidad: cambios.cantidad, motivo: cambios.motivo })
       .eq('id', id)
@@ -173,7 +184,7 @@
 
   function opBorrar(id){
     var aplicar = function(){ datos.merma = datos.merma.filter(function(x){ return x.id !== id; }); };
-    if(!modoOnline){ aplicar(); guardarLocal(); return Promise.resolve(true); }
+    if(esLocal()){ aplicar(); guardarLocal(); return Promise.resolve(true); }
     return conOp(sb.from('trota_merma').delete().eq('id', id)
       .then(function(res){
         if(res.error) throw res.error;
@@ -187,7 +198,7 @@
   // lado del servidor (función trota_merma_reemplazar de setup.sql): o
   // entra todo el respaldo o no cambia nada.
   function opReemplazarTodo(nuevos){
-    if(!modoOnline){
+    if(esLocal()){
       datos = nuevos; guardarLocal();
       return Promise.resolve(true);
     }
@@ -219,35 +230,46 @@
   // cantidades: enteras sin decimales, fracciones con dos (p. ej. 0.5)
   function fmtCant(n){ return n % 1 === 0 ? String(n) : n.toFixed(2); }
 
+  // agrupa registros por una etiqueta (producto, motivo, turno, usuario, día…)
+  function agrupar(regs, clave){
+    var acc = {};
+    regs.forEach(function(r){
+      var k = clave(r) || '—';
+      if(!acc[k]) acc[k] = { nombre: k, cantidad: 0, veces: 0 };
+      acc[k].cantidad = redondear(acc[k].cantidad + r.cantidad);
+      acc[k].veces++;
+    });
+    return Object.keys(acc).map(function(k){ return acc[k]; });
+  }
+
   function resumenMes(y,m){
     var k = claveMes(y,m);
     var regs = datos.merma
       .filter(function(r){ return r.fecha.slice(0,7) === k; })
       .sort(function(a,b){ return a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : 0; });
     // agrupar por producto sin distinguir mayúsculas ("croissant" y "Croissant" son lo mismo)
-    var porProducto = {}, porMotivo = {};
+    var porProducto = {};
     regs.forEach(function(r){
       var kp = r.producto.toLowerCase();
       if(!porProducto[kp]) porProducto[kp] = { nombre: r.producto, cantidad: 0, veces: 0 };
       porProducto[kp].nombre = r.producto;
       porProducto[kp].cantidad = redondear(porProducto[kp].cantidad + r.cantidad);
       porProducto[kp].veces++;
-      if(!porMotivo[r.motivo]) porMotivo[r.motivo] = { nombre: r.motivo, cantidad: 0, veces: 0 };
-      porMotivo[r.motivo].cantidad = redondear(porMotivo[r.motivo].cantidad + r.cantidad);
-      porMotivo[r.motivo].veces++;
     });
-    function aLista(obj, medida){
-      return Object.keys(obj).map(function(x){ return obj[x]; })
-        .sort(function(a,b){ return b[medida] - a[medida]; });
-    }
-    return { regs: regs, productos: aLista(porProducto,'cantidad'), motivos: aLista(porMotivo,'veces') };
+    var productos = Object.keys(porProducto).map(function(x){ return porProducto[x]; })
+      .sort(function(a,b){ return b.cantidad - a.cantidad; });
+    var motivos = agrupar(regs, function(r){ return r.motivo; })
+      .sort(function(a,b){ return b.veces - a.veces; });
+    return { regs: regs, productos: productos, motivos: motivos };
   }
 
   // ---------- Render ----------
   function pintarBarras(cont, lista, medida){
     cont.innerHTML = '';
     var top = lista.slice(0, 8);
-    var max = top.length ? top[0][medida] : 1; // la lista ya viene ordenada por la medida
+    var max = 0;
+    top.forEach(function(it){ if(it[medida] > max) max = it[medida]; });
+    if(!max) max = 1;
     top.forEach(function(item){
       var fila = document.createElement('div');
       fila.className = 'barra-fila';
@@ -259,7 +281,9 @@
       nombre.title = item.nombre;
       var dato = document.createElement('span');
       dato.className = 'barra-dato';
-      dato.textContent = fmtCant(item.cantidad) + ' · ' + item.veces + (item.veces === 1 ? ' vez' : ' veces');
+      dato.textContent = item.veces
+        ? fmtCant(item.cantidad) + ' · ' + item.veces + (item.veces === 1 ? ' vez' : ' veces')
+        : '0';
       info.appendChild(nombre);
       info.appendChild(dato);
       var pista = document.createElement('div');
@@ -275,7 +299,7 @@
     if(lista.length > top.length){
       var mas = document.createElement('div');
       mas.className = 'barra-mas';
-      mas.textContent = '… y ' + (lista.length - top.length) + ' más (el detalle completo va en el CSV).';
+      mas.textContent = '… y ' + (lista.length - top.length) + ' más (el detalle completo va en el Excel).';
       cont.appendChild(mas);
     }
   }
@@ -298,6 +322,53 @@
         o.value = p.nombre;
         dl.appendChild(o);
       });
+  }
+
+  // ---------- Análisis de la merma ----------
+  function pintarAnalisis(){
+    // tendencia: los 6 meses que terminan en el mes visible
+    var meses = [];
+    for(var i = 5; i >= 0; i--){
+      var mm = vista.m - i, yy = vista.y;
+      while(mm < 1){ mm += 12; yy--; }
+      meses.push({ y: yy, m: mm });
+    }
+    var tendencia = meses.map(function(x){
+      var k = claveMes(x.y, x.m), cant = 0, veces = 0;
+      datos.merma.forEach(function(r){
+        if(r.fecha.slice(0,7) === k){ cant = redondear(cant + r.cantidad); veces++; }
+      });
+      return { nombre: MESES_CORTO[x.m-1] + ' ' + String(x.y).slice(2), cantidad: cant, veces: veces };
+    });
+
+    var r = resumenMes(vista.y, vista.m);
+    var hay = r.regs.length > 0 || tendencia.some(function(t){ return t.veces > 0; });
+    $('analisis').hidden = !hay;
+    if(!hay) return;
+
+    var porTurno = agrupar(r.regs, function(x){ return x.turno; });
+    var turnos = TURNOS.map(function(t){
+      return porTurno.find(function(p){ return p.nombre === t; }) || { nombre: t, cantidad: 0, veces: 0 };
+    });
+
+    var porDia = agrupar(r.regs, function(x){
+      var p = x.fecha.split('-');
+      return DIAS[new Date(+p[0], +p[1]-1, +p[2]).getDay()];
+    });
+    var dias = [1,2,3,4,5,6,0].map(function(d){
+      return porDia.find(function(p){ return p.nombre === DIAS[d]; });
+    }).filter(Boolean);
+
+    var usuarios = agrupar(r.regs, function(x){ return x.usuario; })
+      .sort(function(a,b){ return b.cantidad - a.cantidad; });
+
+    Array.prototype.forEach.call(document.querySelectorAll('#analisis .an-mes'), function(el){
+      el.textContent = MESES[vista.m-1];
+    });
+    pintarBarras($('anTendencia'), tendencia, 'cantidad');
+    pintarBarras($('anTurnos'), turnos, 'cantidad');
+    pintarBarras($('anDias'), dias, 'cantidad');
+    pintarBarras($('anUsuarios'), usuarios, 'cantidad');
   }
 
   function pintar(){
@@ -329,6 +400,7 @@
       pintarBarras($('topMotivos'), r.motivos, 'veces');
     }
 
+    pintarAnalisis();
     llenarProductos();
 
     var cont = $('listaMerma');
@@ -340,7 +412,7 @@
       cont.appendChild(v);
       return;
     }
-    // en pantalla lo más reciente va arriba (el CSV y el reporte impreso siguen en orden cronológico)
+    // en pantalla lo más reciente va arriba (el Excel y el reporte impreso siguen en orden cronológico)
     r.regs.slice().reverse().forEach(function(reg){
       var fila = document.createElement('div');
       fila.className = 'mov egreso';
@@ -507,39 +579,8 @@
     cerrarForm(); pintar();
   });
 
-  // ---------- Reporte CSV ----------
-  function csvCampo(v){
-    v = String(v == null ? '' : v);
-    if(/^[=+\-@]/.test(v)) v = "'" + v; // que Excel no lo interprete como fórmula
-    if(/[",\n\r]/.test(v)) v = '"' + v.replace(/"/g,'""') + '"';
-    return v;
-  }
-
-  function generarCSV(){
-    var r = resumenMes(vista.y, vista.m);
-    var t = tituloMes(vista.y, vista.m);
-    var L = [];
-    L.push(['TROTA · Run & café — Reporte mensual de merma', t]);
-    L.push(['Generado', fechaLocalISO(new Date())]);
-    L.push([]);
-    L.push(['POR PRODUCTO']);
-    L.push(['Producto','Cantidad','Registros']);
-    r.productos.forEach(function(p){ L.push([p.nombre, fmtCant(p.cantidad), p.veces]); });
-    L.push([]);
-    L.push(['POR MOTIVO']);
-    L.push(['Motivo','Cantidad','Registros']);
-    r.motivos.forEach(function(m){ L.push([m.nombre, fmtCant(m.cantidad), m.veces]); });
-    L.push([]);
-    L.push(['REGISTROS']);
-    L.push(['Fecha','Turno','Producto','Cantidad','Motivo','Registró']);
-    r.regs.forEach(function(reg){
-      L.push([reg.fecha, reg.turno, reg.producto, fmtCant(reg.cantidad), reg.motivo, reg.usuario || '']);
-    });
-    return L.map(function(fila){ return fila.map(csvCampo).join(','); }).join('\r\n');
-  }
-
-  function descargar(nombre, contenido, tipoMime){
-    var blob = new Blob([contenido], {type: tipoMime});
+  // ---------- Exportar a Excel (.xlsx con formato) ----------
+  function descargarBlob(nombre, blob){
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = nombre;
@@ -547,11 +588,66 @@
     a.click();
     setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 500);
   }
+  function descargar(nombre, contenido, tipoMime){
+    descargarBlob(nombre, new Blob([contenido], {type: tipoMime}));
+  }
 
-  $('btnMermaCSV').addEventListener('click', function(){
-    var csv = '﻿' + generarCSV(); // BOM para que Excel lea acentos
-    descargar('Trota-Merma-' + claveMes(vista.y, vista.m) + '.csv', csv, 'text/csv;charset=utf-8');
-  });
+  function fechaBonita(iso){
+    var p = iso.split('-');
+    return p[2] + '/' + p[1] + '/' + p[0];
+  }
+
+  function exportarExcel(){
+    if(!window.TrotaXLSX){ alert('No se pudo cargar el exportador de Excel. Recarga la página.'); return; }
+    var E = TrotaXLSX.E;
+    var r = resumenMes(vista.y, vista.m);
+    var t = tituloMes(vista.y, vista.m);
+    var practica = modoPrueba ? ' (PRÁCTICA)' : '';
+    function tx(v, s){ return { v: v, estilo: s }; }
+    function num(v, s){ return { v: v, tipo: 'n', estilo: s }; }
+
+    var registros = [];
+    registros.push([tx('Trota · Run & café — Merma de ' + t + practica, E.TITULO)]);
+    registros.push([tx('Generado el ' + fechaLocalISO(new Date()), E.NORMAL)]);
+    registros.push([]);
+    registros.push([tx('Fecha',E.ENCABEZADO), tx('Turno',E.ENCABEZADO), tx('Producto',E.ENCABEZADO), tx('Cantidad',E.ENCABEZADO), tx('Motivo',E.ENCABEZADO), tx('Registró',E.ENCABEZADO)]);
+    if(r.regs.length){
+      r.regs.forEach(function(reg){
+        registros.push([
+          tx(fechaBonita(reg.fecha), E.CELDA), tx(reg.turno, E.CELDA), tx(reg.producto, E.CELDA),
+          num(reg.cantidad, E.CELDA), tx(reg.motivo, E.CELDA), tx(reg.usuario || '', E.CELDA)
+        ]);
+      });
+    }else{
+      registros.push([tx('Sin registros este mes', E.NORMAL)]);
+    }
+
+    var usuarios = agrupar(r.regs, function(x){ return x.usuario; })
+      .sort(function(a,b){ return b.cantidad - a.cantidad; });
+    var resumen = [];
+    resumen.push([tx('Resumen de merma — ' + t + practica, E.TITULO)]);
+    resumen.push([]);
+    resumen.push([tx('Por producto', E.SUB)]);
+    resumen.push([tx('Producto',E.ENCABEZADO), tx('Cantidad',E.ENCABEZADO), tx('Registros',E.ENCABEZADO)]);
+    r.productos.forEach(function(p){ resumen.push([tx(p.nombre,E.CELDA), num(p.cantidad,E.CELDA), num(p.veces,E.CELDA)]); });
+    resumen.push([]);
+    resumen.push([tx('Por motivo', E.SUB)]);
+    resumen.push([tx('Motivo',E.ENCABEZADO), tx('Cantidad',E.ENCABEZADO), tx('Registros',E.ENCABEZADO)]);
+    r.motivos.forEach(function(m){ resumen.push([tx(m.nombre,E.CELDA), num(m.cantidad,E.CELDA), num(m.veces,E.CELDA)]); });
+    resumen.push([]);
+    resumen.push([tx('Por quién registra', E.SUB)]);
+    resumen.push([tx('Persona',E.ENCABEZADO), tx('Cantidad',E.ENCABEZADO), tx('Registros',E.ENCABEZADO)]);
+    usuarios.forEach(function(u){ resumen.push([tx(u.nombre,E.CELDA), num(u.cantidad,E.CELDA), num(u.veces,E.CELDA)]); });
+
+    var blob = TrotaXLSX.crear([
+      { nombre: 'Registros', anchos: [12, 10, 28, 10, 22, 14], filas: registros },
+      { nombre: 'Resumen',   anchos: [28, 12, 12],            filas: resumen }
+    ]);
+    var nombre = 'Trota-Merma-' + (modoPrueba ? 'PRACTICA-' : '') + claveMes(vista.y, vista.m) + '.xlsx';
+    descargarBlob(nombre, blob);
+  }
+
+  $('btnExcel').addEventListener('click', exportarExcel);
 
   // ---------- Reporte imprimible ----------
   function esc(s){
@@ -562,7 +658,7 @@
 
   function generarReporteHTML(){
     var r = resumenMes(vista.y, vista.m);
-    var t = tituloMes(vista.y, vista.m);
+    var t = tituloMes(vista.y, vista.m) + (modoPrueba ? ' (práctica)' : '');
     var logo = document.querySelector('header img.logo').src;
     var h = '';
     h += '<div class="rep-head">';
@@ -613,7 +709,8 @@
 
   // ---------- Respaldo / restauración ----------
   $('btnRespaldo').addEventListener('click', function(){
-    descargar('Trota-Merma-respaldo-' + fechaLocalISO(new Date()) + '.json', JSON.stringify(datos, null, 2), 'application/json');
+    var nombre = 'Trota-Merma-' + (modoPrueba ? 'PRACTICA-' : '') + 'respaldo-' + fechaLocalISO(new Date()) + '.json';
+    descargar(nombre, JSON.stringify(datos, null, 2), 'application/json');
   });
 
   $('btnRestaurar').addEventListener('click', function(){ $('inpRestaurar').click(); });
@@ -628,9 +725,11 @@
         var d = JSON.parse(lector.result);
         if(!d || !Array.isArray(d.merma)) throw new Error('formato');
         var validos = sanear(d.merma);
-        var aviso = '¿Restaurar este respaldo? Se reemplazarán TODOS los registros actuales'
-          + (modoOnline ? ' (de todos los meses y para todo el equipo)' : '')
-          + ' con ' + validos.length + ' registros de merma.';
+        var aviso = modoPrueba
+          ? '¿Restaurar este respaldo en el espacio de PRÁCTICA de este dispositivo? Se reemplazarán los registros de práctica con ' + validos.length + ' registros.'
+          : '¿Restaurar este respaldo? Se reemplazarán TODOS los registros actuales'
+            + (modoOnline ? ' (de todos los meses y para todo el equipo)' : '')
+            + ' con ' + validos.length + ' registros de merma.';
         if(d.merma.length !== validos.length){
           aviso += '\nOjo: ' + (d.merma.length - validos.length) + ' registros del archivo estaban incompletos y se omitirán.';
         }
@@ -652,18 +751,18 @@
     if(refrescando || opsEnVuelo > 0) return;
     if(!$('login').hidden) return; // aún no eligen usuario
     if($('formPanelMerma').classList.contains('abierto')) return; // no pisar lo que se está capturando
-    if(modoOnline){
+    if(esLocal()){
+      datos = cargarLocal();
+      pintar();
+    }else{
       if(!sb) return;
       refrescando = true;
       cargarRemoto().then(pintar).catch(function(){}).then(function(){ refrescando = false; });
-    }else{
-      datos = cargarLocal();
-      pintar();
     }
   }
   document.addEventListener('visibilitychange', function(){ if(!document.hidden) refrescar(); });
   window.addEventListener('pageshow', function(e){ if(e.persisted) refrescar(); });
-  window.addEventListener('storage', function(e){ if(!modoOnline && e.key === CLAVE) refrescar(); });
+  window.addEventListener('storage', function(e){ if(esLocal() && e.key === claveActiva()) refrescar(); });
 
   // ---------- Hoja de selección (¿quién registra?) ----------
   function mostrarSeleccion(mensaje){
@@ -690,27 +789,42 @@
       b.addEventListener('click', function(){ entrar(nombre); });
       cont.appendChild(b);
     });
+    // el usuario de práctica va hasta abajo, ocupando todo el ancho
+    var bp = document.createElement('button');
+    bp.type = 'button';
+    bp.className = 'prueba';
+    bp.textContent = USUARIO_PRUEBA + ' · capacitación';
+    bp.addEventListener('click', function(){ entrar(USUARIO_PRUEBA); });
+    cont.appendChild(bp);
   }
 
   function entrar(nombre){
     usuarioActual = nombre;
+    modoPrueba = (nombre === USUARIO_PRUEBA);
+    document.body.classList.toggle('modo-prueba', modoPrueba);
+    $('bannerPrueba').hidden = !modoPrueba;
+    cerrarForm();
     var listo;
-    if(modoOnline){
-      seleccionCargando('Cargando la merma…');
-      listo = cargarRemoto();
-    }else{
+    if(esLocal()){
       datos = cargarLocal();
       listo = Promise.resolve();
+    }else{
+      seleccionCargando('Cargando la merma…');
+      listo = cargarRemoto();
     }
     listo.then(function(){
       $('login').hidden = true;
       var btn = $('btnCambiar');
       btn.hidden = false;
       btn.textContent = usuarioActual + ' · cambiar';
-      if(modoOnline) revisarImportacionLocal();
+      if(modoOnline && !modoPrueba) revisarImportacionLocal();
+      else $('importBanner').hidden = true;
       pintar();
     }).catch(function(err){
       usuarioActual = '';
+      modoPrueba = false;
+      document.body.classList.remove('modo-prueba');
+      $('bannerPrueba').hidden = true;
       mostrarSeleccion(errorLegible(err));
     });
   }
@@ -719,7 +833,18 @@
     mostrarSeleccion();
   });
 
+  // borrar el espacio de práctica (solo modo capacitación)
+  $('btnBorrarPractica').addEventListener('click', function(){
+    if(!modoPrueba) return;
+    if(!confirm('¿Borrar todos los registros de práctica de este dispositivo?')) return;
+    try{ localStorage.removeItem(CLAVE_PRUEBA); }catch(_e){}
+    datos = { merma: [] };
+    cerrarForm();
+    pintar();
+  });
+
   // ---------- Importar datos capturados antes en este navegador ----------
+  // Solo datos reales del modo ?local; los de práctica jamás se suben.
   function revisarImportacionLocal(){
     try{
       if(localStorage.getItem(CLAVE + '-migrado')) return;

@@ -297,6 +297,12 @@
     padding:18px 8px; font-size:16px; font-weight:700; color:var(--tinta);
   }
   #login .seleccion button:hover{ border-color:var(--rojo); color:var(--rojo); }
+  #login .seleccion .prueba{
+    grid-column:1 / -1;
+    background:none; border:1px dashed var(--borde);
+    color:var(--gris); font-weight:500; font-size:14px; padding:12px 8px;
+  }
+  #login .seleccion .prueba:hover{ color:var(--rojo); border-color:var(--rojo); }
   #login .entrar{ border:0; border-radius:10px; padding:13px; font-weight:700; font-size:15px; color:var(--blanco); background:var(--tinta); }
   #login .entrar:hover{ background:#000; }
   #login .login-error{ color:var(--rojo); font-size:12.5px; min-height:17px; text-align:center; line-height:1.4; margin-top:10px; }
@@ -342,6 +348,9 @@
   body.modo-local footer .solo-local{ display:inline; }
   body:not(.modo-local) footer .solo-online{ display:inline; }
   footer .solo-online{ display:none; }
+  footer .solo-prueba{ display:none; }
+  body.modo-prueba footer .solo-prueba{ display:inline; }
+  body.modo-prueba footer .solo-online, body.modo-prueba footer .solo-local{ display:none !important; }
 </style>
 </head>
 <body>
@@ -371,6 +380,13 @@
 </header>
 
 <main>
+  <div class="import-banner" id="bannerPrueba" hidden>
+    <b>Modo capacitación.</b> Estos registros son de práctica: se guardan solo en este dispositivo y no tocan el registro real del equipo.
+    <div class="import-botones">
+      <button type="button" id="btnBorrarPractica">Borrar registros de práctica</button>
+    </div>
+  </div>
+
   <div class="import-banner" id="importBanner" hidden>
     <span id="importTexto"></span>
     <div class="import-botones">
@@ -451,10 +467,32 @@
     </div>
   </section>
 
+  <section class="merma-top" id="analisis" hidden>
+    <h2>Análisis de la merma</h2>
+    <div class="merma-cols">
+      <div class="merma-col">
+        <h3>Últimos 6 meses</h3>
+        <div id="anTendencia"></div>
+      </div>
+      <div class="merma-col">
+        <h3>Por turno en <span class="an-mes"></span></h3>
+        <div id="anTurnos"></div>
+      </div>
+      <div class="merma-col">
+        <h3>Por día de la semana en <span class="an-mes"></span></h3>
+        <div id="anDias"></div>
+      </div>
+      <div class="merma-col">
+        <h3>Quién registra en <span class="an-mes"></span></h3>
+        <div id="anUsuarios"></div>
+      </div>
+    </div>
+  </section>
+
   <div class="lista-titulo">
     <h2>Merma del mes</h2>
     <div class="exportar">
-      <button id="btnMermaCSV" title="Descarga el reporte de merma en CSV (Excel)">⬇ Excel (CSV)</button>
+      <button id="btnExcel" title="Descarga el reporte mensual en Excel (.xlsx) con formato">⬇ Excel</button>
       <button id="btnMermaImprimir" title="Vista para imprimir o guardar como PDF">🖨 Imprimir / PDF</button>
     </div>
   </div>
@@ -467,6 +505,7 @@
   <div>
     <span class="solo-local">Los datos se guardan en este dispositivo (navegador). Ojo: en iPhone, Safari puede borrarlos si pasas más de una semana sin abrir la app — descarga un respaldo de vez en cuando.</span>
     <span class="solo-online">Los datos se guardan online y todo el equipo comparte el mismo registro.</span>
+    <span class="solo-prueba">Modo capacitación: los registros de práctica viven solo en este dispositivo.</span>
   </div>
   <div class="datos-links">
     <button id="btnRespaldo">Respaldar datos</button> ·
@@ -480,6 +519,7 @@
 <script src="config.js"></script>
 <!-- supabase-js v2.110.2 (UMD) autohospedado: versión fijada, sin depender de un CDN -->
 <script src="supabase.min.js"></script>
+<script src="xlsx.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
