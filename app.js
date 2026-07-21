@@ -2,41 +2,24 @@
   'use strict';
 
   var CLAVE = 'trota-merma-v1';
+  var USUARIOS = ['Daniel','Alexander','Angelica','Fernanda'];
   var TURNOS = ['Mañana','Tarde'];
   var MOTIVOS = ['Caducado','Se echó a perder','Error de preparación','Se quemó','Se cayó / se tiró','Devolución de cliente','Cortesía / degustación','Otro'];
   var MESES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
   var MESES_CORTO = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
 
-  // ---------- Modo: online (Supabase, con contraseña) o local (este navegador) ----------
+  // ---------- Modo: online (Supabase, sin contraseña) o local (este navegador) ----------
   // Abrir con  index.html?local  fuerza el modo local aunque haya configuración.
   var CFG = window.TROTA_CONFIG || {};
   var modoOnline = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY) && !/[?&]local\b/.test(location.search);
-  var sb = null;      // cliente supabase
-  var sesion = null;  // sesión activa
-
-  // Sesión guardada bajo una llave propia: la app de Caja vive en el mismo
-  // dominio (bgname84.github.io) y con la llave por defecto compartirían
-  // sesión; cada app debe iniciar y cerrar la suya sin tocar a la otra.
-  var LLAVE_SESION = 'sb-trota-merma-auth';
-
-  // los usuarios cortos (sin @) se convierten en usuario@trota.mx
-  var DOMINIO_USUARIOS = 'trota.mx';
-  function normalizarUsuario(v){
-    v = String(v == null ? '' : v).trim().toLowerCase();
-    if(v && v.indexOf('@') === -1) v += '@' + DOMINIO_USUARIOS;
-    return v;
-  }
-  function nombreCorto(email){
-    return email.slice(-(DOMINIO_USUARIOS.length + 1)) === '@' + DOMINIO_USUARIOS
-      ? email.slice(0, email.length - DOMINIO_USUARIOS.length - 1)
-      : email;
-  }
+  var sb = null; // cliente supabase
 
   // ---------- Estado ----------
   var datos = { merma: [] };
   var hoy = fechaLocalISO(new Date());
   var vista = { y: +hoy.slice(0,4), m: +hoy.slice(5,7) }; // mes visible
   var editandoId = null;
+  var usuarioActual = ''; // quién captura (elegido en la hoja de selección)
 
   var $ = function(id){ return document.getElementById(id); };
 
@@ -48,7 +31,8 @@
       && typeof m.cantidad === 'number' && isFinite(m.cantidad) && m.cantidad > 0;
   }
 
-  // Repara ids faltantes/duplicados y turnos/motivos fuera de catálogo (respaldos editados a mano)
+  // Repara ids faltantes/duplicados y turnos/motivos fuera de catálogo (respaldos editados a mano).
+  // El usuario se conserva tal cual (puede ser alguien que ya no esté en la lista).
   function sanear(lista){
     var vistos = {};
     return lista.filter(esRegValido).map(function(m){
@@ -57,7 +41,8 @@
         turno: String(m.turno == null ? '' : m.turno),
         producto: String(m.producto).trim().slice(0,60),
         cantidad: redondear(m.cantidad),
-        motivo: String(m.motivo == null ? '' : m.motivo)
+        motivo: String(m.motivo == null ? '' : m.motivo),
+        usuario: String(m.usuario == null ? '' : m.usuario).trim().slice(0,40)
       };
       if(typeof mm.id !== 'string' || !mm.id || vistos[mm.id]) mm.id = nuevoId();
       vistos[mm.id] = 1;
@@ -105,7 +90,6 @@
     if(/relation .* does not exist|Could not find the table|Could not find the function|PGRST205|PGRST202/i.test(m)){
       return 'La base de datos no está configurada todavía: corre setup.sql (completo y actualizado) en el SQL Editor de Supabase.';
     }
-    if(/JWT|token|expired|401|refresh/i.test(m)) return 'Tu sesión caducó. Recarga la página y vuelve a entrar.';
     if(/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Sin conexión. Revisa tu internet e intenta de nuevo.';
     return m || 'Error desconocido.';
   }
@@ -121,13 +105,13 @@
   }
 
   function cargarRemoto(){
-    return sb.from('trota_merma').select('id,fecha,turno,producto,cantidad,motivo')
+    return sb.from('trota_merma').select('id,fecha,turno,producto,cantidad,motivo,usuario')
       .order('fecha',{ascending:true}).order('creado',{ascending:true}).order('id',{ascending:true})
       .then(function(res){
         if(res.error) throw res.error;
         datos = {
           merma: sanear((res.data || []).map(function(r){
-            return { id: r.id, fecha: r.fecha, turno: r.turno || '', producto: r.producto, cantidad: Number(r.cantidad), motivo: r.motivo || '' };
+            return { id: r.id, fecha: r.fecha, turno: r.turno || '', producto: r.producto, cantidad: Number(r.cantidad), motivo: r.motivo || '', usuario: r.usuario || '' };
           }))
         };
       });
@@ -143,7 +127,7 @@
     }
     // id generado en el cliente: si la red falla DESPUÉS de guardar y el
     // usuario reintenta, el duplicado choca (23505) y se trata como éxito
-    var fila = { fecha: reg.fecha, turno: reg.turno, producto: reg.producto, cantidad: reg.cantidad, motivo: reg.motivo };
+    var fila = { fecha: reg.fecha, turno: reg.turno, producto: reg.producto, cantidad: reg.cantidad, motivo: reg.motivo, usuario: reg.usuario };
     if(window.crypto && crypto.randomUUID) fila.id = reg.id || (reg.id = crypto.randomUUID());
     return conOp(sb.from('trota_merma')
       .insert(fila)
@@ -163,6 +147,7 @@
       .catch(function(err){ alert('No se pudo guardar la merma.\n' + errorLegible(err)); return false; }));
   }
 
+  // al editar NO se cambia el usuario: el registro queda firmado por quien lo capturó
   function opActualizar(id, cambios){
     var aplicar = function(){
       var reg = datos.merma.find(function(x){ return x.id === id; });
@@ -208,7 +193,7 @@
     }
     return conOp(sb.rpc('trota_merma_reemplazar', {
       regs: nuevos.merma.map(function(m){
-        return { fecha: m.fecha, turno: m.turno, producto: m.producto, cantidad: m.cantidad, motivo: m.motivo };
+        return { fecha: m.fecha, turno: m.turno, producto: m.producto, cantidad: m.cantidad, motivo: m.motivo, usuario: m.usuario };
       })
     })
       .then(function(res){
@@ -376,7 +361,8 @@
       cat.className = 'cat'; cat.textContent = reg.motivo;
       det.appendChild(cat);
       var turno = document.createElement('span');
-      turno.className = 'turno'; turno.textContent = reg.turno;
+      turno.className = 'turno';
+      turno.textContent = reg.turno + (reg.usuario ? ' · ' + reg.usuario : '');
       det.appendChild(turno);
       var prod = document.createElement('div');
       prod.className = 'concepto'; prod.textContent = reg.producto;
@@ -497,7 +483,7 @@
     if(editandoId){
       listo = opActualizar(editandoId, { fecha: fecha, turno: turno, producto: producto, cantidad: cantidad, motivo: motivo });
     }else{
-      listo = opAgregar({ fecha: fecha, turno: turno, producto: producto, cantidad: cantidad, motivo: motivo });
+      listo = opAgregar({ fecha: fecha, turno: turno, producto: producto, cantidad: cantidad, motivo: motivo, usuario: usuarioActual });
     }
     var btn = $('btnGuardarMerma');
     btn.disabled = true;
@@ -545,9 +531,9 @@
     r.motivos.forEach(function(m){ L.push([m.nombre, fmtCant(m.cantidad), m.veces]); });
     L.push([]);
     L.push(['REGISTROS']);
-    L.push(['Fecha','Turno','Producto','Cantidad','Motivo']);
+    L.push(['Fecha','Turno','Producto','Cantidad','Motivo','Registró']);
     r.regs.forEach(function(reg){
-      L.push([reg.fecha, reg.turno, reg.producto, fmtCant(reg.cantidad), reg.motivo]);
+      L.push([reg.fecha, reg.turno, reg.producto, fmtCant(reg.cantidad), reg.motivo, reg.usuario || '']);
     });
     return L.map(function(fila){ return fila.map(csvCampo).join(','); }).join('\r\n');
   }
@@ -607,10 +593,10 @@
 
     h += '<h2>Registros (' + r.regs.length + ')</h2>';
     if(r.regs.length){
-      h += '<table><thead><tr><th>Fecha</th><th>Turno</th><th>Producto</th><th class="num">Cantidad</th><th>Motivo</th></tr></thead><tbody>';
+      h += '<table><thead><tr><th>Fecha</th><th>Turno</th><th>Producto</th><th class="num">Cantidad</th><th>Motivo</th><th>Registró</th></tr></thead><tbody>';
       r.regs.forEach(function(reg){
         h += '<tr><td>' + esc(reg.fecha) + '</td><td>' + esc(reg.turno) + '</td><td>' + esc(reg.producto) + '</td>';
-        h += '<td class="num">' + fmtCant(reg.cantidad) + '</td><td>' + esc(reg.motivo) + '</td></tr>';
+        h += '<td class="num">' + fmtCant(reg.cantidad) + '</td><td>' + esc(reg.motivo) + '</td><td>' + esc(reg.usuario || '') + '</td></tr>';
       });
       h += '</tbody></table>';
     }
@@ -643,7 +629,7 @@
         if(!d || !Array.isArray(d.merma)) throw new Error('formato');
         var validos = sanear(d.merma);
         var aviso = '¿Restaurar este respaldo? Se reemplazarán TODOS los registros actuales'
-          + (modoOnline ? ' (de todos los meses y para todos los usuarios)' : '')
+          + (modoOnline ? ' (de todos los meses y para todo el equipo)' : '')
           + ' con ' + validos.length + ' registros de merma.';
         if(d.merma.length !== validos.length){
           aviso += '\nOjo: ' + (d.merma.length - validos.length) + ' registros del archivo estaban incompletos y se omitirán.';
@@ -664,9 +650,10 @@
   var refrescando = false;
   function refrescar(){
     if(refrescando || opsEnVuelo > 0) return;
+    if(!$('login').hidden) return; // aún no eligen usuario
     if($('formPanelMerma').classList.contains('abierto')) return; // no pisar lo que se está capturando
     if(modoOnline){
-      if(!sesion || !sb) return;
+      if(!sb) return;
       refrescando = true;
       cargarRemoto().then(pintar).catch(function(){}).then(function(){ refrescando = false; });
     }else{
@@ -678,80 +665,58 @@
   window.addEventListener('pageshow', function(e){ if(e.persisted) refrescar(); });
   window.addEventListener('storage', function(e){ if(!modoOnline && e.key === CLAVE) refrescar(); });
 
-  // ---------- Login (solo modo online) ----------
-  function mostrarLogin(mensaje){
+  // ---------- Hoja de selección (¿quién registra?) ----------
+  function mostrarSeleccion(mensaje){
     $('login').hidden = false;
     $('loginError').textContent = mensaje || '';
     $('loginCargando').hidden = true;
-    $('formLogin').hidden = false;
+    $('listaSeleccion').hidden = false;
   }
-  function loginCargando(texto){
+  function seleccionCargando(texto){
     $('login').hidden = false;
-    $('formLogin').hidden = true;
+    $('listaSeleccion').hidden = true;
     $('loginError').textContent = '';
     $('loginCargando').textContent = texto;
     $('loginCargando').hidden = false;
   }
-  function ocultarLogin(){
-    $('login').hidden = true;
+
+  function llenarSeleccion(){
+    var cont = $('listaSeleccion');
+    cont.innerHTML = '';
+    USUARIOS.forEach(function(nombre){
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = nombre;
+      b.addEventListener('click', function(){ entrar(nombre); });
+      cont.appendChild(b);
+    });
   }
 
-  function alEntrar(s){
-    sesion = s;
-    loginCargando('Cargando la merma…');
-    // 1) ¿este correo está autorizado para la merma?
-    sb.from('trota_merma_usuarios').select('email').eq('email', s.user.email).maybeSingle()
-      .then(function(res){
-        if(res.error) throw res.error;
-        if(!res.data){
-          // solo se cierra la sesión de ESTA app (scope local): si la
-          // cuenta sí tiene acceso a la caja, esa sesión no se toca
-          sb.auth.signOut({ scope: 'local' });
-          sesion = null;
-          mostrarLogin('Tu cuenta (' + s.user.email + ') no tiene acceso al registro de merma. Pide que te agreguen desde «Usuarios».');
-          return null;
-        }
-        // 2) cargar datos
-        return cargarRemoto().then(function(){
-          ocultarLogin();
-          $('btnSalir').hidden = false;
-          $('btnUsuarios').hidden = false;
-          $('sepUsuarios').hidden = false;
-          revisarImportacionLocal();
-          pintar();
-        });
-      })
-      .catch(function(err){
-        sesion = null;
-        mostrarLogin(errorLegible(err));
-      });
+  function entrar(nombre){
+    usuarioActual = nombre;
+    var listo;
+    if(modoOnline){
+      seleccionCargando('Cargando la merma…');
+      listo = cargarRemoto();
+    }else{
+      datos = cargarLocal();
+      listo = Promise.resolve();
+    }
+    listo.then(function(){
+      $('login').hidden = true;
+      var btn = $('btnCambiar');
+      btn.hidden = false;
+      btn.textContent = usuarioActual + ' · cambiar';
+      if(modoOnline) revisarImportacionLocal();
+      pintar();
+    }).catch(function(err){
+      usuarioActual = '';
+      mostrarSeleccion(errorLegible(err));
+    });
   }
 
-  $('formLogin').addEventListener('submit', function(ev){
-    ev.preventDefault();
-    var email = normalizarUsuario($('loginEmail').value);
-    var pass = $('loginPass').value;
-    if(!email){ mostrarLogin('Escribe tu usuario.'); return; }
-    loginCargando('Entrando…');
-    sb.auth.signInWithPassword({ email: email, password: pass })
-      .then(function(res){
-        if(res.error){
-          var m = /Invalid login credentials/i.test(res.error.message || '')
-            ? 'Correo o contraseña incorrectos.'
-            : errorLegible(res.error);
-          mostrarLogin(m);
-          return;
-        }
-        alEntrar(res.data.session);
-      })
-      .catch(function(err){ mostrarLogin(errorLegible(err)); });
-  });
-
-  $('btnSalir').addEventListener('click', function(){
-    if(!confirm('¿Cerrar sesión?')) return;
-    var fin = function(){ location.reload(); };
-    // scope local: cerrar aquí no debe tumbar la sesión de la app de Caja
-    if(sb) sb.auth.signOut({ scope: 'local' }).then(fin).catch(fin); else fin();
+  $('btnCambiar').addEventListener('click', function(){
+    mostrarSeleccion();
   });
 
   // ---------- Importar datos capturados antes en este navegador ----------
@@ -763,12 +728,12 @@
       var d = JSON.parse(crudo);
       var locales = sanear((d && d.merma) || []);
       if(!locales.length) return;
-      $('importTexto').textContent = 'Hay ' + locales.length + ' registros de merma guardados en este navegador (del modo sin contraseña). ¿Los subimos a la merma online?';
+      $('importTexto').textContent = 'Hay ' + locales.length + ' registros de merma guardados en este navegador (del modo local). ¿Los subimos a la merma online?';
       $('importBanner').hidden = false;
       $('btnImportarSi').onclick = function(){
         $('btnImportarSi').disabled = true;
         conOp(sb.from('trota_merma').insert(locales.map(function(m){
-          return { fecha: m.fecha, turno: m.turno, producto: m.producto, cantidad: m.cantidad, motivo: m.motivo };
+          return { fecha: m.fecha, turno: m.turno, producto: m.producto, cantidad: m.cantidad, motivo: m.motivo, usuario: m.usuario };
         })))
         .then(function(res){
           if(res.error) throw res.error;
@@ -794,143 +759,27 @@
     }catch(e){ /* datos locales ilegibles: no estorbar */ }
   }
 
-  // ---------- Usuarios (solo modo online) ----------
-  // Alta: se crea la cuenta (signUp con un cliente aparte para no tocar la
-  // sesión actual) y se agrega el correo a trota_merma_usuarios (la lista
-  // que da acceso a ESTA app; la de la caja es independiente). Si el correo
-  // ya tenía cuenta (p. ej. por la app de Caja), solo se agrega a la lista
-  // y conserva su contraseña. Baja: se quita de la lista.
-  var dlgUsuarios = $('dlgUsuarios');
-
-  function pintarUsuarios(lista){
-    var cont = $('listaUsuarios');
-    cont.innerHTML = '';
-    lista.forEach(function(u){
-      var fila = document.createElement('div');
-      fila.className = 'usuario-fila';
-      var nombre = document.createElement('span');
-      nombre.textContent = nombreCorto(u.email);
-      nombre.title = u.email;
-      fila.appendChild(nombre);
-      if(sesion && u.email === normalizarUsuario(sesion.user.email)){
-        var tu = document.createElement('span');
-        tu.className = 'usuario-tu';
-        tu.textContent = 'tú';
-        fila.appendChild(tu);
-      }else{
-        var quitar = document.createElement('button');
-        quitar.className = 'usuario-quitar';
-        quitar.setAttribute('aria-label','Quitar acceso a ' + u.email);
-        quitar.textContent = '✕';
-        quitar.addEventListener('click', function(){
-          if(!confirm('¿Quitar el acceso de ' + nombreCorto(u.email) + '? Ya no podrá entrar al registro de merma.')) return;
-          conOp(sb.from('trota_merma_usuarios').delete().eq('email', u.email)
-            .then(function(res){
-              if(res.error) throw res.error;
-              return abrirUsuarios();
-            })
-            .catch(function(err){ $('usuariosError').textContent = 'No se pudo quitar. ' + errorLegible(err); }));
-        });
-        fila.appendChild(quitar);
-      }
-      cont.appendChild(fila);
-    });
-  }
-
-  function abrirUsuarios(){
-    $('usuariosError').textContent = '';
-    return sb.from('trota_merma_usuarios').select('email').order('email',{ascending:true})
-      .then(function(res){
-        if(res.error) throw res.error;
-        pintarUsuarios(res.data || []);
-        if(!dlgUsuarios.open && dlgUsuarios.showModal) dlgUsuarios.showModal();
-      })
-      .catch(function(err){ alert('No se pudo consultar la lista de usuarios.\n' + errorLegible(err)); });
-  }
-
-  $('btnUsuarios').addEventListener('click', function(){ abrirUsuarios(); });
-  $('btnUsuariosCerrar').addEventListener('click', function(){
-    $('inpNuevoUsuario').value = ''; $('inpNuevaClave').value = '';
-    if(dlgUsuarios.close) dlgUsuarios.close();
-  });
-
-  $('btnAgregarUsuario').addEventListener('click', function(){
-    var email = normalizarUsuario($('inpNuevoUsuario').value);
-    var clave = $('inpNuevaClave').value;
-    var err = $('usuariosError');
-    err.textContent = '';
-    if(!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ err.textContent = 'Escribe un usuario (p. ej. "marta") o un correo válido.'; return; }
-    if(clave.length < 8){ err.textContent = 'La contraseña debe tener al menos 8 caracteres.'; return; }
-    var btn = $('btnAgregarUsuario');
-    btn.disabled = true;
-    // cliente aparte: signUp iniciaría sesión como el usuario nuevo y nos sacaría
-    var sbAlta = supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
-    var avisoConfirmacion = false, avisoYaExistia = false;
-    conOp(sbAlta.auth.signUp({ email: email, password: clave })
-      .then(function(res){
-        if(res.error){
-          if(/already registered/i.test(res.error.message || '')){ avisoYaExistia = true; return null; } // la cuenta ya existía: solo dar acceso
-          if(/Signups not allowed/i.test(res.error.message || '')) throw new Error('El registro está desactivado en Supabase. Actívalo en Authentication → Sign In / Providers → Email → "Allow new users to sign up".');
-          throw res.error;
-        }
-        if(res.data && res.data.user && !res.data.session) avisoConfirmacion = true;
-        return null;
-      })
-      .then(function(){
-        return sb.from('trota_merma_usuarios').insert({ email: email });
-      })
-      .then(function(res){
-        if(res.error && res.error.code !== '23505') throw res.error; // 23505: ya estaba en la lista
-        $('inpNuevoUsuario').value = ''; $('inpNuevaClave').value = '';
-        if(avisoConfirmacion){
-          alert('Usuario agregado, pero Supabase le envió un correo de confirmación y no podrá entrar hasta confirmarlo.\nPara que esto no haga falta: Authentication → Sign In / Providers → Email → desactiva "Confirm email".');
-        }else if(avisoYaExistia){
-          alert('Esa cuenta ya existía (p. ej. de la app de Caja), así que solo se le dio acceso a la merma. Conserva su contraseña anterior (la que escribiste aquí no se usó).');
-        }
-        return abrirUsuarios();
-      })
-      .catch(function(err2){ err.textContent = 'No se pudo agregar. ' + errorLegible(err2); })
-      .then(function(){ btn.disabled = false; }));
-  });
-
   // ---------- Arranque ----------
   llenarTurnos();
   llenarMotivos();
+  llenarSeleccion();
   // el logo del login reusa el data-URI del header (para no duplicarlo)
   var loginLogo = document.querySelector('#login .login-logo');
   if(loginLogo) loginLogo.src = document.querySelector('header img.logo').src;
 
   if(!('TROTA_CONFIG' in window)){
     // config.js no cargó (esto no pasa por "modo local": ahí config existe con URL vacía)
-    mostrarLogin('No se pudo cargar la configuración. Revisa tu internet y recarga la página.');
-    $('formLogin').hidden = true;
-  }else if(modoOnline){
-    if(!window.supabase){
-      mostrarLogin('No se pudo cargar la conexión. Revisa tu internet y recarga la página.');
-      $('formLogin').hidden = true;
-    }else{
-      sb = supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, { auth: { storageKey: LLAVE_SESION } });
-      // sesión cerrada o caducada mientras la app está abierta → volver al login
-      sb.auth.onAuthStateChange(function(evento){
-        if(evento === 'SIGNED_OUT' && sesion){
-          sesion = null;
-          $('btnSalir').hidden = true;
-          $('btnUsuarios').hidden = true;
-          $('sepUsuarios').hidden = true;
-          mostrarLogin('Tu sesión terminó. Vuelve a entrar.');
-        }
-      });
-      loginCargando('Un momento…');
-      sb.auth.getSession()
-        .then(function(res){
-          var s = res.data && res.data.session;
-          if(s) alEntrar(s); else mostrarLogin();
-        })
-        .catch(function(){ mostrarLogin(); });
-    }
+    mostrarSeleccion('No se pudo cargar la configuración. Revisa tu internet y recarga la página.');
+    $('listaSeleccion').hidden = true;
+  }else if(modoOnline && !window.supabase){
+    mostrarSeleccion('No se pudo cargar la conexión. Revisa tu internet y recarga la página.');
+    $('listaSeleccion').hidden = true;
   }else{
-    datos = cargarLocal();
-    document.body.classList.add('modo-local');
-    pintar();
+    if(modoOnline){
+      sb = supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+    }else{
+      document.body.classList.add('modo-local');
+    }
+    mostrarSeleccion();
   }
 })();
